@@ -2,6 +2,6 @@
     path = src/webrtc_src/libdatachannel
     url = https://github.com/paullouisageneau/libdatachannel.git
 [submodule "src/vision/keyboard-vision"]
-	path = src/vision/keyboard-vision
+	path = src/keyboard-vision
 	url = https://github.com/GonzagaRobotics/ObjectDetectionSystem.git
 	branch = keyboard-ros

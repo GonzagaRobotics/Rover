@@ -19,5 +19,6 @@
         "chrono": "cpp"
     },
     "cmake.ignoreCMakeListsMissing": true,
-    "cmake.sourceDirectory": "${workspaceFolder}/src/auto/obstacle_avoid/"
+    "cmake.sourceDirectory": "${workspaceFolder}/src/auto/obstacle_avoid/",
+    "ROS2.distro": "humble"
 }
