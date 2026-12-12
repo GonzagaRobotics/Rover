@@ -5,20 +5,32 @@
         "/opt/ros/humble/local/lib/python3.10/dist-packages",
         "./install/core_interfaces/local/lib/python3.10/dist-packages",
         "./install/drive_interfaces/local/lib/python3.10/dist-packages",
-        "./install/auto_msgs/local/lib/python3.10/dist-packages",
+        "./install/auto_msgs/local/lib/python3.10/dist-packages"
     ],
     "python.analysis.extraPaths": [
         "/opt/ros/humble/lib/python3.10/site-packages",
         "/opt/ros/humble/local/lib/python3.10/dist-packages",
         "./install/core_interfaces/local/lib/python3.10/dist-packages",
         "./install/drive_interfaces/local/lib/python3.10/dist-packages",
-        "./install/auto_msgs/local/lib/python3.10/dist-packages",
+        "./install/auto_msgs/local/lib/python3.10/dist-packages"
     ],
+    "ty.configuration": {
+        "environment": {
+            "python-version": "3.10",
+            "extra-paths": [
+                "/usr/lib/python3/dist-packages",
+                "/opt/ros/humble/lib/python3.10/site-packages",
+                "/opt/ros/humble/local/lib/python3.10/dist-packages",
+                "~/.pytypings"
+            ]
+        }
+    },
     "files.associations": {
         ".dockerignore": "plaintext",
         "chrono": "cpp"
     },
     "cmake.ignoreCMakeListsMissing": true,
     "cmake.sourceDirectory": "${workspaceFolder}/src/auto/obstacle_avoid/",
-    "ROS2.distro": "humble"
+    "ROS2.distro": "humble",
+    "python-envs.defaultEnvManager": "ms-python.python:system"
 }
