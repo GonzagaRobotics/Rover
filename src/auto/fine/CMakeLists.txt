@@ -8,17 +8,7 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
-find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
-find_package(nav_msgs REQUIRED)
-find_package(auto_msgs REQUIRED)
-find_package(visualization_msgs REQUIRED)
-find_package(tf2_ros REQUIRED)
-find_package(pcl_ros REQUIRED)
-find_package(pcl_conversions REQUIRED)
-
-find_package(Eigen3 REQUIRED )
-find_package(PCL REQUIRED)
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
@@ -32,22 +22,13 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
 endif()
 
-include_directories(include/fine)
-include_directories(${PCL_INCLUDE_DIRS})
+include_directories(include)
 
-add_executable(fine src/main.cpp src/fine_node.cpp src/pgr.cpp src/obstacles.cpp)
-target_link_libraries(fine 
-  rclcpp::rclcpp 
-  ${std_msgs_TARGETS}
-  ${sensor_msgs_TARGETS} 
-  ${nav_msgs_TARGETS} 
-  ${auto_msgs_TARGETS}
-  ${visualization_msgs_TARGETS}
-  ${PCL_LIBRARIES} 
-  Eigen3::Eigen 
-  tf2_ros::tf2_ros)
-# These dependencies don't seem to have the proper targets needed for target_link_libraries, so for now, just use the old style
-ament_target_dependencies(fine pcl_ros pcl_conversions)
+add_library(pgr_base STATIC src/pgr.cpp)
+ament_target_dependencies(pgr_base rclcpp sensor_msgs)
+
+add_executable(fine src/main.cpp src/fine_node.cpp)
+target_link_libraries(fine pgr_base)
 
 install(TARGETS fine DESTINATION lib/${PROJECT_NAME})
 ament_package()

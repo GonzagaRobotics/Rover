@@ -1,144 +1,93 @@
-#include "fine_node.hpp"
+#include "fine/fine_node.hpp"
 
-void FineNode::fix_cb(const sensor_msgs::msg::NavSatFix::SharedPtr msg)
+#include <algorithm>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
+
+namespace PGR
 {
-  if (msg->status.status == sensor_msgs::msg::NavSatStatus::STATUS_NO_FIX) {
-    return;
-  }
+FineNode::FineNode() : Node("fine_node", "auto")
+{
+  using namespace std::placeholders;
 
-  if (!location_) {
-    location_ = std::make_shared<auto_msgs::msg::Location>();
-  }
+  const auto input_topic = declare_parameter<std::string>("input_topic", "/points");
+  const auto ground_topic = declare_parameter<std::string>("ground_topic", "/pgr/ground");
+  const auto obstacle_topic = declare_parameter<std::string>("obstacle_topic", "/pgr/obstacles");
 
-  location_->latitude = msg->latitude;
-  location_->longitude = msg->longitude;
+  Params params;
+
+  params.robot_radius = declare_parameter("robot_radius", 0.7);
+
+  params.grid_half_extent = declare_parameter("grid_half_extent", 40.0);
+  params.pillar_width = declare_parameter("pillar_width", 0.4);
+
+  params.delta_minmax = declare_parameter("delta_minmax", 0.4);
+  params.delta_env = declare_parameter("delta_env", 0.4);
+  params.env_radius = declare_parameter("env_radius", 4);
+
+  pgr_ = std::make_unique<Pgr>(params);
+
+  ground_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(ground_topic, 10);
+  obstacle_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(obstacle_topic, 10);
+  cloud_sub_ =
+    create_subscription<sensor_msgs::msg::PointCloud2>(input_topic, 10, std::bind(&FineNode::cloud_cb, this, _1));
 }
 
-void FineNode::imu_cb(const sensor_msgs::msg::Imu::SharedPtr) {}
-
-void FineNode::pcl_cb(const PclMsg::SharedPtr msg)
+void FineNode::cloud_cb(sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
 {
-  auto cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
-  pcl::fromROSMsg(*msg, *cloud);
+  const std::vector<Point> labelled = pgr_->process(to_points(*msg));
 
-  // Crop out the robot
-  pcl::CropBox<pcl::PointXYZ> crop_box;
-  crop_box.setInputCloud(cloud);
-  crop_box.setMin(Eigen::Vector4f(-0.5, -0.5, -1.0, 1.0));
-  crop_box.setMax(Eigen::Vector4f(0.5, 0.5, 1.0, 1.0));
-  crop_box.setNegative(true);
-  crop_box.filter(*cloud);
+  ground_pub_->publish(to_msg(labelled, LABEL_GROUND, msg->header));
+  obstacle_pub_->publish(to_msg(labelled, LABEL_OBJECT, msg->header));
+}
 
-  // Crop out points that are too far away
-  crop_box.setMin(Eigen::Vector4f(-10.0, -10.0, -10.0, 1.0));
-  crop_box.setMax(Eigen::Vector4f(10.0, 10.0, 10.0, 1.0));
-  crop_box.setNegative(false);
-  crop_box.filter(*cloud);
+std::vector<Point> FineNode::to_points(const sensor_msgs::msg::PointCloud2 & in)
+{
+  std::vector<Point> points;
+  points.reserve(static_cast<size_t>(in.width) * in.height);
 
-  auto obstacle_cloud = pgr_.remove_ground(cloud).makeShared();
+  sensor_msgs::PointCloud2ConstIterator<float> iter_x(in, "x");
+  sensor_msgs::PointCloud2ConstIterator<float> iter_y(in, "y");
+  sensor_msgs::PointCloud2ConstIterator<float> iter_z(in, "z");
 
-  PclMsg output_msg;
-  pcl::toROSMsg(*obstacle_cloud, output_msg);
-  output_msg.header = msg->header;
-  pcl_pub_->publish(output_msg);
+  for (; iter_x != iter_x.end(); ++iter_x, ++iter_y, ++iter_z) {
+    points.push_back({*iter_x, *iter_y, *iter_z, LABEL_NOT_CONSIDERED});
+  }
 
-  obstacles_.update(obstacle_cloud, Eigen::Vector2f::Zero());
-  auto rep = obstacles_.get_grid();
+  return points;
+}
 
-  // Publish the vector as a marker for visualization
-  auto rep_vec = obstacles_.compute_vector();
-  visualization_msgs::msg::Marker marker_msg;
-  marker_msg.header = msg->header;
-  marker_msg.ns = "obstacle_vector";
-  marker_msg.id = 0;
-  marker_msg.type = visualization_msgs::msg::Marker::ARROW;
-  marker_msg.action = visualization_msgs::msg::Marker::ADD;
-  marker_msg.pose.orientation.w = 1.0;
-  marker_msg.scale.x = 0.1;
-  marker_msg.scale.y = 0.2;
-  marker_msg.color.a = 1.0;
-  marker_msg.color.r = 1.0;
-  marker_msg.points.push_back(geometry_msgs::msg::Point());
-  geometry_msgs::msg::Point end_point;
-  end_point.x = rep_vec.x();
-  end_point.y = rep_vec.y();
-  marker_msg.points.push_back(end_point);
-  marker_pub_->publish(marker_msg);
+sensor_msgs::msg::PointCloud2 FineNode::to_msg(
+  const std::vector<Point> & points, int label, const std_msgs::msg::Header & header)
+{
+  sensor_msgs::msg::PointCloud2 out;
+  out.header = header;
+  // Only binned points are labelled, and those are all finite
+  out.is_dense = true;
 
-  nav_msgs::msg::OccupancyGrid grid_msg;
-  grid_msg.header = msg->header;
-  grid_msg.info.resolution = 0.1;
-  grid_msg.info.width = rep.cols();
-  grid_msg.info.height = rep.rows();
-  grid_msg.info.origin.position.x = -10.0;
-  grid_msg.info.origin.position.y = -10.0;
-  grid_msg.data.resize(rep.size());
-  for (int i = 0; i < rep.rows(); ++i) {
-    for (int j = 0; j < rep.cols(); ++j) {
-      grid_msg.data[j * rep.cols() + i] = static_cast<int8_t>(rep(i, j));
+  const auto has_label = [label](const Point & p) { return p.label == label; };
+
+  sensor_msgs::PointCloud2Modifier modifier(out);
+  modifier.setPointCloud2FieldsByString(1, "xyz");
+  modifier.resize(std::count_if(points.begin(), points.end(), has_label));
+
+  sensor_msgs::PointCloud2Iterator<float> iter_x(out, "x");
+  sensor_msgs::PointCloud2Iterator<float> iter_y(out, "y");
+  sensor_msgs::PointCloud2Iterator<float> iter_z(out, "z");
+
+  for (const auto & p : points) {
+    if (!has_label(p)) {
+      continue;
     }
-  }
-  grid_pub_->publish(grid_msg);
-}
 
-void FineNode::goal_cb(const auto_msgs::msg::Location::SharedPtr msg)
-{
-  if (!goal_location_) {
-    goal_location_ = std::make_shared<auto_msgs::msg::Location>();
-  }
+    *iter_x = p.x;
+    *iter_y = p.y;
+    *iter_z = p.z;
 
-  goal_location_->latitude = msg->latitude;
-  goal_location_->longitude = msg->longitude;
-}
-
-void FineNode::stop_cb(const std_msgs::msg::Empty::SharedPtr) { goal_location_.reset(); }
-
-void FineNode::timer_cb()
-{
-  // Move towards the goal location, faking movement as a test
-  if (!goal_location_ || !location_) {
-    return;
+    ++iter_x;
+    ++iter_y;
+    ++iter_z;
   }
 
-  double lat_diff = goal_location_->latitude - location_->latitude;
-  double lon_diff = goal_location_->longitude - location_->longitude;
-
-  double bearing = std::atan2(lon_diff, lat_diff);
-  double lat_move = 0.0001 * std::cos(bearing);
-  double lon_move = 0.0001 * std::sin(bearing);
-
-  location_->latitude += std::abs(lat_move) < std::abs(lat_diff) ? lat_move : lat_diff;
-  location_->longitude += std::abs(lon_move) < std::abs(lon_diff) ? lon_move : lon_diff;
-
-  std::cout << "Moved to: (" << location_->latitude << ", " << location_->longitude << ")\n";
-
-  sensor_msgs::msg::NavSatFix fix_msg;
-  fix_msg.latitude = location_->latitude;
-  fix_msg.longitude = location_->longitude;
-  fix_msg.status.status = sensor_msgs::msg::NavSatStatus::STATUS_FIX;
-
-  location_pub_->publish(fix_msg);
+  return out;
 }
-
-FineNode::FineNode() : rclcpp::Node("fine_node", "auto")
-{
-  // Test init of location
-  location_ = std::make_shared<auto_msgs::msg::Location>();
-  location_->latitude = 38.40645261293369;
-  location_->longitude = -110.79137336968033;
-
-  grid_pub_ = this->create_publisher<nav_msgs::msg::OccupancyGrid>("fine_grid", 10);
-  pcl_pub_ = this->create_publisher<PclMsg>("fine_pcl", 10);
-  marker_pub_ = this->create_publisher<visualization_msgs::msg::Marker>("fine_marker", 10);
-
-  //   fix_sub_ = this->create_subscription<FixMsg>("/fix", 10, BIND(fix_cb));
-  imu_sub_ = this->create_subscription<ImuMsg>("/imu", 10, BIND(imu_cb));
-  pcl_sub_ = this->create_subscription<PclMsg>("/autonomy_module_lidar/points", 10, BIND(pcl_cb));
-
-  stop_sub_ = this->create_subscription<EmptyMsg>("fine_stop", 10, BIND(stop_cb));
-  goal_sub_ = this->create_subscription<LocMsg>("fine_goal", 10, BIND(goal_cb));
-
-  location_pub_ = this->create_publisher<FixMsg>("/fix", 10);
-
-  timer_ = this->create_wall_timer(std::chrono::seconds(1), std::bind(&FineNode::timer_cb, this));
-}
+}  // namespace PGR

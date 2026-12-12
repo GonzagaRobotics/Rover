@@ -1,136 +1,163 @@
-#include "pgr.hpp"
+#include "fine/pgr.hpp"
 
-void PGR::set_extents()
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace PGR
 {
-  float min_x = std::numeric_limits<float>::max();
-  float max_x = std::numeric_limits<float>::lowest();
-  float min_y = std::numeric_limits<float>::max();
-  float max_y = std::numeric_limits<float>::lowest();
-
-  for (const auto & point : *input_) {
-    min_x = std::min(min_x, point.x);
-    max_x = std::max(max_x, point.x);
-    min_y = std::min(min_y, point.y);
-    max_y = std::max(max_y, point.y);
-  }
-
-  points_extent_min_ = Eigen::Vector2f(min_x, min_y);
-  points_extent_max_ = Eigen::Vector2f(max_x, max_y);
-
-  num_pillars_x_ = std::ceil((max_x - min_x) / pillar_resolution_);
-  num_pillars_y_ = std::ceil((max_y - min_y) / pillar_resolution_);
-}
-
-void PGR::set_points_to_pillars()
+void Pgr::bin_points(const std::vector<Point> & cloud)
 {
-  for (const auto & point : *input_) {
-    int pillar_x = std::floor((point.x - points_extent_min_.x()) / pillar_resolution_);
-    int pillar_y = std::floor((point.y - points_extent_min_.y()) / pillar_resolution_);
+  // Start with the same unsorted list of points as the input cloud, but we can
+  // also start counting up how many points are in each pillar
+  for (size_t i = 0; i < cloud.size(); i++) {
+    const Point & p = cloud[i];
 
-    if (pillar_x < 0) {
-      pillar_x = 0;
-    } else if (pillar_x >= num_pillars_x_) {
-      pillar_x = num_pillars_x_ - 1;
+    // Invalid returns (e.g. NaN in organized clouds) cannot be binned
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+      point_pillars_[i] = -1;
+      continue;
     }
 
-    if (pillar_y < 0) {
-      pillar_y = 0;
-    } else if (pillar_y >= num_pillars_y_) {
-      pillar_y = num_pillars_y_ - 1;
+    // Points inside the robot radius are not considered
+    if (p.x * p.x + p.y * p.y < params_.robot_radius * params_.robot_radius) {
+      point_pillars_[i] = -1;
+      continue;
     }
 
-    points_pillars_.push_back(pillar_y * num_pillars_x_ + pillar_x);
+    // Points outside the grid footprint are not considered
+    if (std::abs(p.x) >= params_.grid_half_extent || std::abs(p.y) >= params_.grid_half_extent) {
+      point_pillars_[i] = -1;
+      continue;
+    }
+
+    int p_x = static_cast<int>(std::floor(p.x / params_.pillar_width)) + pillars_side_ / 2;
+    int p_y = static_cast<int>(std::floor(p.y / params_.pillar_width)) + pillars_side_ / 2;
+
+    // Guard against float rounding at the grid border
+    if (p_x < 0 || p_x >= pillars_side_ || p_y < 0 || p_y >= pillars_side_) {
+      point_pillars_[i] = -1;
+      continue;
+    }
+
+    point_pillars_[i] = p_x * pillars_side_ + p_y;
+    pillar_counts_[point_pillars_[i]]++;
+  }
+
+  // With counts known, we can compute starting indices for each pillar
+  pillar_starts_[0] = 0;
+  for (int i = 1; i < pillars_side_ * pillars_side_; i++) {
+    pillar_starts_[i] = pillar_starts_[i - 1] + pillar_counts_[i - 1];
+  }
+
+  // Reset counts to use them as running indices while filling in the sorted list of points
+  std::fill(pillar_counts_.begin(), pillar_counts_.end(), 0);
+
+  // Now we can fill in the sorted list of points, using the starting indices and counts
+  for (size_t i = 0; i < cloud.size(); i++) {
+    int pillar_index = point_pillars_[i];
+    if (pillar_index == -1) {
+      continue;
+    }
+
+    int sorted_index = pillar_starts_[pillar_index] + pillar_counts_[pillar_index];
+    pillar_points_[sorted_index] = static_cast<int>(i);
+    pillar_counts_[pillar_index]++;
   }
 }
 
-bool PGR::is_pillar_within_lgb(int pillar_index, const std::vector<float> & mins) const
+float Pgr::calc_lgb(int p_x, int p_y) const
 {
-  int num_check = std::ceil(env_radius_ / pillar_resolution_);
-  int pillar_x = pillar_index % num_pillars_x_;
-  int pillar_y = pillar_index / num_pillars_x_;
+  // Lowest point of the surrounding pillars, excluding the pillar itself
+  float min = std::numeric_limits<float>::max();
 
-  for (int dx = -num_check; dx <= num_check; ++dx) {
-    for (int dy = -num_check; dy <= num_check; ++dy) {
-      int check_x = pillar_x + dx;
-      int check_y = pillar_y + dy;
+  for (int dx = -params_.env_radius; dx <= params_.env_radius; dx++) {
+    for (int dy = -params_.env_radius; dy <= params_.env_radius; dy++) {
+      int neighbor_x = p_x + dx;
+      int neighbor_y = p_y + dy;
+      int neighbor_index = neighbor_x * pillars_side_ + neighbor_y;
 
-      if (check_x < 0 || check_x >= num_pillars_x_ || check_y < 0 || check_y >= num_pillars_y_) {
+      if (dx == 0 && dy == 0) {
         continue;
       }
 
-      int check_index = check_y * num_pillars_x_ + check_x;
-      // Ignore if the neighboring pillar is empty
-      if (mins[check_index] == std::numeric_limits<float>::max()) {
+      if (neighbor_x < 0 || neighbor_x >= pillars_side_ || neighbor_y < 0 || neighbor_y >= pillars_side_) {
         continue;
       }
 
-      if (mins[pillar_index] - mins[check_index] < delta_env_) {
-        return false;
+      if (pillar_counts_[neighbor_index] == 0) {
+        continue;  // No points in this neighboring pillar
+      }
+
+      min = std::min(min, mins_[neighbor_index]);
+    }
+  }
+
+  return min;
+}
+
+std::vector<Point> Pgr::process(const std::vector<Point> & in)
+{
+  if (in.size() > NUM_POINTS) {
+    throw std::runtime_error("Input cloud has too many points for the fixed-size buffers");
+  }
+
+  // Reset data
+  std::fill(pillar_starts_.begin(), pillar_starts_.end(), 0);
+  std::fill(pillar_counts_.begin(), pillar_counts_.end(), 0);
+  std::fill(mins_.begin(), mins_.end(), std::numeric_limits<float>::max());
+  std::fill(maxs_.begin(), maxs_.end(), std::numeric_limits<float>::lowest());
+
+  bin_points(in);
+
+  // Copy the original cloud to the output so we can label points in place
+  std::vector<Point> output = in;
+
+  // Calculate min and max for each pillar
+  for (size_t i = 0; i < in.size(); i++) {
+    int pillar_index = point_pillars_[i];
+    if (pillar_index == -1) {
+      continue;
+    }
+
+    mins_[pillar_index] = std::min(mins_[pillar_index], in[i].z);
+    maxs_[pillar_index] = std::max(maxs_[pillar_index], in[i].z);
+  }
+
+  for (int p_x = 0; p_x < pillars_side_; p_x++) {
+    for (int p_y = 0; p_y < pillars_side_; p_y++) {
+      int p_idx = p_x * pillars_side_ + p_y;
+
+      if (pillar_counts_[p_idx] == 0) {
+        continue;  // No points in this pillar
+      }
+
+      float min = mins_[p_idx];
+      float max = maxs_[p_idx];
+
+      // Ground is flat and close to the local ground baseline, which is only computed for flat pillars
+      const bool is_ground = max - min <= params_.delta_minmax && min - calc_lgb(p_x, p_y) < params_.delta_env;
+      const int label = is_ground ? LABEL_GROUND : LABEL_OBJECT;
+
+      for (int pt_idx = pillar_starts_[p_idx]; pt_idx < pillar_starts_[p_idx] + pillar_counts_[p_idx]; pt_idx++) {
+        output[pillar_points_[pt_idx]].label = label;
       }
     }
   }
 
-  return true;
+  return output;
 }
 
-pcl::PointCloud<pcl::PointXYZ> PGR::remove_ground(
-  pcl::PointCloud<pcl::PointXYZ>::ConstPtr input_cloud)
+Pgr::Pgr(const Params & params)
+: params_(params),
+  pillars_side_(2 * static_cast<int>(std::ceil(params.grid_half_extent / params.pillar_width))),
+  pillar_starts_(pillars_side_ * pillars_side_),
+  pillar_points_(NUM_POINTS),
+  pillar_counts_(pillars_side_ * pillars_side_),
+  point_pillars_(NUM_POINTS),
+  mins_(pillars_side_ * pillars_side_),
+  maxs_(pillars_side_ * pillars_side_)
 {
-  input_ = input_cloud;
-  points_pillars_.clear();
-
-  set_extents();
-  set_points_to_pillars();
-
-  pcl::Indices kept_indices;
-
-  std::vector<bool> removed_pillars(num_pillars_x_ * num_pillars_y_, false);
-  std::vector<float> pillars_min(
-    num_pillars_x_ * num_pillars_y_, std::numeric_limits<float>::max());
-  std::vector<float> pillars_max(
-    num_pillars_x_ * num_pillars_y_, std::numeric_limits<float>::lowest());
-
-  // Calculate min and max z for each pillar for later
-  for (size_t i = 0; i < input_->size(); ++i) {
-    int pillar_index = points_pillars_[i];
-
-    // Skip invalid points
-    if (pillar_index < 0) {
-      continue;
-    }
-    float z = input_->points[i].z;
-
-    pillars_min[pillar_index] = std::min(pillars_min[pillar_index], z);
-    pillars_max[pillar_index] = std::max(pillars_max[pillar_index], z);
-  }
-
-  for (size_t i = 0; i < removed_pillars.size(); ++i) {
-    // Ignore if the pillar is empty
-    if (pillars_min[i] == std::numeric_limits<float>::max()) {
-      continue;
-    }
-    // Or if the pillar has enough height variation to be considered non-ground
-    if (pillars_max[i] - pillars_min[i] > delta_minmax_) {
-      continue;
-    }
-
-    // Now, do the more expensive check if the pillar is high enough above the local ground baseline
-    if (!is_pillar_within_lgb(i, pillars_min)) {
-      removed_pillars[i] = true;
-    }
-  }
-
-  // Collect points that are not in removed pillars
-  for (size_t i = 0; i < input_->size(); ++i) {
-    int pillar_index = points_pillars_[i];
-
-    if (pillar_index >= 0 && !removed_pillars[pillar_index]) {
-      kept_indices.push_back(i);
-    }
-  }
-
-  // Clear input pointer so it can be released after we are done with it
-  input_ = nullptr;
-
-  return pcl::PointCloud<pcl::PointXYZ>(*input_cloud, kept_indices);
 }
+}  // namespace PGR
